@@ -16,8 +16,9 @@ import subprocess
 import tempfile
 import time
 import wave
+from contextlib import contextmanager
 from pathlib import Path
-from typing import List, Optional
+from typing import Generator, List, Optional
 
 import typer
 
@@ -75,6 +76,36 @@ def log_command(stage: str, cmd: list[str], debug_stages: set[str] | None = None
         return
     quoted_cmd = " ".join(shlex.quote(str(part)) for part in cmd)
     print(f"[audio-toolkit][{stage}] running: {quoted_cmd}", flush=True)
+
+
+@contextmanager
+def timed_stage(stage_record: dict[str, str | float]) -> Generator[None, None, None]:
+    stage_record.pop("reason", None)
+    if stage_record["status"] != "failed":
+        stage_record["status"] = "running"
+    started_at = time.perf_counter()
+    try:
+        yield
+    except Exception:
+        stage_record["status"] = "failed"
+        raise
+    else:
+        if stage_record["status"] == "running":
+            stage_record["status"] = "success"
+    finally:
+        stage_record["elapsed_time_seconds"] = round(
+            float(stage_record["elapsed_time_seconds"])
+            + max(0.0, time.perf_counter() - started_at),
+            3,
+        )
+
+
+def skipped_stage(reason: str) -> dict[str, str | float]:
+    return {
+        "status": "skipped",
+        "elapsed_time_seconds": 0.0,
+        "reason": reason,
+    }
 
 
 def normalize_asr_language(language: str | None) -> str | None:
@@ -807,9 +838,49 @@ def run_process_pipeline(
             },
             "warnings": warnings,
             "logs": logs,
+            "stages": {
+                "demucs": skipped_stage(
+                    "Demucs was skipped because existing stems are being reused."
+                    if skip_demucs
+                    else "Not included in the requested pipeline stage."
+                    if not only_demucs and stage not in {"full", "base"}
+                    else "Demucs was not run."
+                ),
+                "analysis": skipped_stage(
+                    "Only Demucs was requested."
+                    if only_demucs
+                    else "Not included in the requested pipeline stage."
+                    if stage not in {"full", "base"}
+                    else "No analysis was run."
+                ),
+                "midi": skipped_stage(
+                    "Only Demucs was requested."
+                    if only_demucs
+                    else "No eligible stems were processed for MIDI."
+                ),
+                "asr": skipped_stage(
+                    "Only Demucs was requested."
+                    if only_demucs
+                    else "ASR was disabled by the --no-asr option."
+                    if skip_asr
+                    else "Not included in the requested pipeline stage."
+                    if stage not in {"full", "asr"}
+                    else "No vocal stems were available for transcription."
+                ),
+                "spectrogram": skipped_stage(
+                    "Only Demucs was requested."
+                    if only_demucs
+                    else "Spectrogram generation was not requested."
+                    if not spectro_bool
+                    else "Not included in the requested pipeline stage."
+                    if stage not in {"full", "base"}
+                    else "No eligible stems were processed."
+                ),
+            },
             "status": "processing",
         }
 
+        demucs_failed = False
         if only_demucs or stage in {"full", "base"}:
             if skip_demucs:
                 actual_stems_path = get_existing_demucs_stems(stems_dir)
@@ -820,33 +891,54 @@ def run_process_pipeline(
                 )
             else:
                 # 1. Separate audio with Demucs.
-                actual_stems_count = run_demucs_with_fallback(
-                    audio_path, stems_dir, stems_count, debug_steps
-                )
-                track_manifest["models"]["demucs"]["model"] = (
-                    "htdemucs_6s" if actual_stems_count == 6 else "htdemucs"
-                )
-
-                short_actual_stems_path_bool = True
-                actual_stems_path = stems_dir / track_name
-                if short_actual_stems_path_bool:
-                    shutil.copytree(str(stems_dir / track_name),str(stems_dir), dirs_exist_ok=True)
-                    shutil.rmtree(str(stems_dir / track_name), ignore_errors=False)
+                try:
+                    with timed_stage(track_manifest["stages"]["demucs"]):
+                        actual_stems_count = run_demucs_with_fallback(
+                            audio_path, stems_dir, stems_count, debug_steps
+                        )
+                except (RuntimeError, subprocess.CalledProcessError) as exc:
+                    demucs_failed = True
+                    message = f"Demucs failed: {exc}"
+                    track_manifest["status"] = "failed"
+                    track_manifest["warnings"].append(message)
+                    track_manifest["logs"].append(
+                        {"level": "warning", "message": message}
+                    )
                     actual_stems_path = stems_dir / track_name
-                    if not actual_stems_path.exists():
-                        actual_stems_path = stems_dir
+                else:
+                    track_manifest["models"]["demucs"]["model"] = (
+                        "htdemucs_6s" if actual_stems_count == 6 else "htdemucs"
+                    )
 
-            if not actual_stems_path.is_dir():
-                raise RuntimeError(
-                    f"Demucs did not create the expected stem directory: "
+                    short_actual_stems_path_bool = True
+                    actual_stems_path = stems_dir / track_name
+                    if short_actual_stems_path_bool:
+                        shutil.copytree(str(stems_dir / track_name),str(stems_dir), dirs_exist_ok=True)
+                        shutil.rmtree(str(stems_dir / track_name), ignore_errors=False)
+                        actual_stems_path = stems_dir / track_name
+                        if not actual_stems_path.exists():
+                            actual_stems_path = stems_dir
+
+            if not demucs_failed and not actual_stems_path.is_dir():
+                demucs_failed = True
+                track_manifest["stages"]["demucs"]["status"] = "failed"
+                message = (
+                    "Demucs did not create the expected stem directory: "
                     f"{actual_stems_path}"
+                )
+                track_manifest["status"] = "failed"
+                track_manifest["warnings"].append(message)
+                track_manifest["logs"].append(
+                    {"level": "warning", "message": message}
                 )
         else:
             actual_stems_path = input_dir
 
         if only_demucs:
             track_out_dir.mkdir(parents=True, exist_ok=True)
-            for stem_file in actual_stems_path.glob("*.wav"):
+            for stem_file in (
+                () if demucs_failed else actual_stems_path.glob("*.wav")
+            ):
                 stem_type = stem_file.stem.lower()
                 track_manifest["stems"][stem_type] = os.path.relpath(
                     stem_file, track_out_dir
@@ -859,11 +951,18 @@ def run_process_pipeline(
             track_manifest["processing_time_seconds"] = round(
                 time.perf_counter() - track_started_at, 3
             )
-            track_manifest["status"] = "success"
+            if track_manifest["status"] == "processing":
+                track_manifest["status"] = "success"
+            if track_manifest["status"] == "failed":
+                execution_manifest["status"] = "failed"
             track_manifest["logs"].append(
                 {
                     "level": "info",
-                    "message": "Demucs stem generation finished; later processing was skipped.",
+                    "message": (
+                        "Demucs stem generation failed; later processing was skipped."
+                        if demucs_failed
+                        else "Demucs stem generation finished; later processing was skipped."
+                    ),
                 }
             )
             execution_manifest["results"].append(track_manifest)
@@ -891,7 +990,8 @@ def run_process_pipeline(
                 )
             try:
                 log_command("base", cmd_analysis, debug_steps)
-                subprocess.run(cmd_analysis, check=True)
+                with timed_stage(track_manifest["stages"]["analysis"]):
+                    subprocess.run(cmd_analysis, check=True)
             except subprocess.CalledProcessError as exc:
                 print(f"Analiza zakończyła się kodem: {exc.returncode}", file=sys.stderr)
                 print(f"Polecenie: {exc.cmd}", file=sys.stderr)
@@ -938,7 +1038,9 @@ def run_process_pipeline(
 
         # 3. Przetwarzanie Poszczególnych Ścieżek (MIDI / ASR / Heurystyka)
         midi_dir.mkdir(parents=True, exist_ok=True)
-        for stem_file in actual_stems_path.glob("*.wav"):
+        for stem_file in (
+            () if demucs_failed else actual_stems_path.glob("*.wav")
+        ):
             stem_type = stem_file.stem.lower()
             print(
                 f"[audio-toolkit] Processing stem {stem_file.name} for {audio_path.name}.",
@@ -954,35 +1056,75 @@ def run_process_pipeline(
                     "--model", asr_model,
                     "--language", normalized_lang or "None",
                 ]
-                log_command("asr", cmd_asr, debug_steps)
-                subprocess.run(cmd_asr, check=True)
-                track_manifest["transcription"] = {
-                    "txt": str(asr_dir / f"{stem_file.stem}.txt") if write_absolute_paths_bool else os.path.relpath(str(asr_dir / f"{stem_file.stem}.txt"), track_out_dir),
-                    "json": str(asr_dir / f"{stem_file.stem}.json") if write_absolute_paths_bool else os.path.relpath(str(asr_dir / f"{stem_file.stem}.json"), track_out_dir),
-                    "srt": str(asr_dir / f"{stem_file.stem}.srt") if write_absolute_paths_bool else os.path.relpath(str(asr_dir / f"{stem_file.stem}.srt"), track_out_dir)
-                }
+                try:
+                    log_command("asr", cmd_asr, debug_steps)
+                    with timed_stage(track_manifest["stages"]["asr"]):
+                        subprocess.run(cmd_asr, check=True)
+                except subprocess.CalledProcessError as exc:
+                    message = (
+                        f"ASR failed for {stem_file.name} "
+                        f"(exit code {exc.returncode})"
+                    )
+                    track_manifest["status"] = "failed"
+                    track_manifest["warnings"].append(message)
+                    track_manifest["logs"].append(
+                        {"level": "warning", "message": message}
+                    )
+                else:
+                    track_manifest["transcription"] = {
+                        "txt": str(asr_dir / f"{stem_file.stem}.txt") if write_absolute_paths_bool else os.path.relpath(str(asr_dir / f"{stem_file.stem}.txt"), track_out_dir),
+                        "json": str(asr_dir / f"{stem_file.stem}.json") if write_absolute_paths_bool else os.path.relpath(str(asr_dir / f"{stem_file.stem}.json"), track_out_dir),
+                        "srt": str(asr_dir / f"{stem_file.stem}.srt") if write_absolute_paths_bool else os.path.relpath(str(asr_dir / f"{stem_file.stem}.srt"), track_out_dir)
+                    }
 
             if "drum" in stem_type and stage in {"full", "base"}:
                 # Heurystyka perkusyjna
                 out_midi = midi_dir / f"drums.mid"
-                run_heuristics_with_chunking(
-                    "drums", stem_file, out_midi, detected_tempo, debug_steps
-                )
-                track_manifest["midi"]["drums"] = str(out_midi) if write_absolute_paths_bool else os.path.relpath(out_midi, track_out_dir)
+                try:
+                    with timed_stage(track_manifest["stages"]["midi"]):
+                        run_heuristics_with_chunking(
+                            "drums", stem_file, out_midi, detected_tempo, debug_steps
+                        )
+                except (RuntimeError, subprocess.CalledProcessError) as exc:
+                    out_midi.unlink(missing_ok=True)
+                    message = (
+                        f"Drum MIDI generation failed for {stem_file.name}: {exc}"
+                    )
+                    track_manifest["status"] = "failed"
+                    track_manifest["warnings"].append(message)
+                    track_manifest["logs"].append(
+                        {"level": "warning", "message": message}
+                    )
+                else:
+                    track_manifest["midi"]["drums"] = str(out_midi) if write_absolute_paths_bool else os.path.relpath(out_midi, track_out_dir)
             elif "bass" in stem_type and stage in {"full", "base"}:
                 # Heurystyka basowa
                 out_midi = midi_dir / f"bass.mid"
-                run_heuristics_with_chunking(
-                    "bass", stem_file, out_midi, detected_tempo, debug_steps
-                )
-                track_manifest["midi"]["bass"] = str(out_midi) if write_absolute_paths_bool else os.path.relpath(out_midi, track_out_dir)
+                try:
+                    with timed_stage(track_manifest["stages"]["midi"]):
+                        run_heuristics_with_chunking(
+                            "bass", stem_file, out_midi, detected_tempo, debug_steps
+                        )
+                except (RuntimeError, subprocess.CalledProcessError) as exc:
+                    out_midi.unlink(missing_ok=True)
+                    message = (
+                        f"Bass MIDI generation failed for {stem_file.name}: {exc}"
+                    )
+                    track_manifest["status"] = "failed"
+                    track_manifest["warnings"].append(message)
+                    track_manifest["logs"].append(
+                        {"level": "warning", "message": message}
+                    )
+                else:
+                    track_manifest["midi"]["bass"] = str(out_midi) if write_absolute_paths_bool else os.path.relpath(out_midi, track_out_dir)
             elif stage in {"full", "tf"}:
                 out_midi = midi_dir / f"{stem_type}.mid"
                 out_midi.unlink(missing_ok=True)
                 try:
-                    run_basic_pitch_with_chunking(
-                        stem_file, out_midi, debug_steps
-                    )
+                    with timed_stage(track_manifest["stages"]["midi"]):
+                        run_basic_pitch_with_chunking(
+                            stem_file, out_midi, debug_steps
+                        )
                 except subprocess.CalledProcessError as exc:
                     out_midi.unlink(missing_ok=True)
                     message = (
@@ -1009,9 +1151,10 @@ def run_process_pipeline(
                 spectro_dir.mkdir(parents=True, exist_ok=True)
                 out_spectro = spectro_dir.joinpath(f"spectrogram.{stem_type}.png")
                 try:
-                    run_spectrogram_with_chunking(
-                        stem_file, out_spectro, stage=stage, debug_steps=debug_steps
-                    )
+                    with timed_stage(track_manifest["stages"]["spectrogram"]):
+                        run_spectrogram_with_chunking(
+                            stem_file, out_spectro, stage=stage, debug_steps=debug_steps
+                        )
                 except subprocess.CalledProcessError as exc:
                     out_spectro.unlink(missing_ok=True)
                     print(
@@ -1027,6 +1170,7 @@ def run_process_pipeline(
                     track_manifest["logs"].append(
                         {"level": "warning", "message": track_manifest["warnings"][-1]}
                     )
+                    track_manifest["status"] = "failed"
                 else:
                     track_manifest["spectrograms"][stem_type] = str(out_spectro) if write_absolute_paths_bool else os.path.relpath(out_spectro, track_out_dir)
         analysis_data = track_manifest["analysis"]
