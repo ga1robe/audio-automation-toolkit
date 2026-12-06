@@ -280,6 +280,11 @@ data/output_results/example/
 
 The `spectrograms` directory is created only when `--spectro` or `--spectrogram` is enabled.
 
+Each track in the JSON report includes a `stages` object for Demucs, analysis,
+MIDI, ASR, and spectrogram generation. Every stage records its
+`elapsed_time_seconds` and a `status` of `success`, `failed`, or `skipped`;
+skipped stages also include a reason.
+
 ## CLI parameters
 
 ```text
