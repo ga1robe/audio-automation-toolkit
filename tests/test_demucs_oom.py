@@ -138,6 +138,18 @@ def test_pipeline_runs_analysis_after_demucs_stems_are_ready(tmp_path):
     }
     assert track_manifest["outputs"]["midi"]
     assert track_manifest["processing_time_seconds"] >= 0
+    assert set(track_manifest["stages"]) == {
+        "demucs", "analysis", "midi", "asr", "spectrogram"
+    }
+    assert all(
+        stage["elapsed_time_seconds"] >= 0
+        for stage in track_manifest["stages"].values()
+    )
+    assert track_manifest["stages"]["demucs"]["status"] == "success"
+    assert track_manifest["stages"]["analysis"]["status"] == "success"
+    assert track_manifest["stages"]["midi"]["status"] == "success"
+    assert track_manifest["stages"]["asr"]["status"] == "skipped"
+    assert track_manifest["stages"]["spectrogram"]["status"] == "skipped"
 
 
 def test_pipeline_reuses_existing_stems_when_demucs_is_skipped(tmp_path):
@@ -252,6 +264,45 @@ def test_pipeline_can_generate_stems_without_running_later_stages(tmp_path):
     assert track_manifest["midi"] == {}
     assert track_manifest["models"]["basic_pitch"]["model"] is None
     assert track_manifest["models"]["whisper"]["model"] is None
+    assert track_manifest["stages"]["demucs"]["status"] == "success"
+    assert track_manifest["stages"]["analysis"]["status"] == "skipped"
+    assert track_manifest["stages"]["midi"]["status"] == "skipped"
+    assert track_manifest["stages"]["asr"]["status"] == "skipped"
+    assert track_manifest["stages"]["spectrogram"]["status"] == "skipped"
+
+
+def test_pipeline_reports_demucs_failure_without_marking_it_successful(tmp_path):
+    input_dir = tmp_path / "input"
+    output_dir = tmp_path / "output"
+    input_dir.mkdir()
+    (input_dir / "mix.wav").touch()
+
+    with (
+        patch.object(
+            audio_toolkit,
+            "get_audio_metadata",
+            return_value={
+                "duration_seconds": 1.0,
+                "sample_rate": 44100,
+                "channels": 2,
+            },
+        ),
+        patch.object(
+            audio_toolkit,
+            "run_demucs_with_fallback",
+            side_effect=RuntimeError("Demucs exhausted its retries"),
+        ),
+    ):
+        manifest = audio_toolkit.run_process_pipeline(
+            input_dir, output_dir, only_demucs=True
+        )
+
+    track_manifest = manifest["results"][0]
+    assert manifest["status"] == "failed"
+    assert track_manifest["status"] == "failed"
+    assert track_manifest["stages"]["demucs"]["status"] == "failed"
+    assert track_manifest["stages"]["demucs"]["elapsed_time_seconds"] >= 0
+    assert track_manifest["stages"]["analysis"]["status"] == "skipped"
 
 
 def test_run_command_writes_manifest_to_requested_path(tmp_path, monkeypatch):
@@ -339,6 +390,8 @@ def test_pipeline_records_analysis_failure_in_manifest(tmp_path):
     assert track_manifest["warnings"] == [
         "Audio analysis failed with exit code 1"
     ]
+    assert track_manifest["stages"]["analysis"]["status"] == "failed"
+    assert track_manifest["stages"]["analysis"]["elapsed_time_seconds"] >= 0
     assert track_manifest["logs"][-1]["level"] == "info"
     assert "failed" in track_manifest["logs"][-1]["message"]
 
@@ -392,7 +445,10 @@ def test_pipeline_continues_when_spectrogram_is_killed(tmp_path, capsys):
     assert track_manifest["analysis"]["tempo"] == 120
     assert track_manifest["stems"]["other"]
     assert track_manifest["spectrograms"] == {}
-    assert track_manifest["status"] == "success"
+    assert track_manifest["status"] == "failed"
+    assert manifest["status"] == "failed"
+    assert track_manifest["stages"]["spectrogram"]["status"] == "failed"
+    assert track_manifest["stages"]["spectrogram"]["elapsed_time_seconds"] >= 0
     assert track_manifest["warnings"] == [
         "Spectrogram generation failed for other.wav (exit code -9)"
     ]

@@ -108,6 +108,9 @@ def test_pipeline_records_basic_pitch_failure_in_manifest(tmp_path):
 
     track_manifest = manifest["results"][0]
     assert track_manifest["status"] == "failed"
+    assert manifest["status"] == "failed"
+    assert track_manifest["stages"]["midi"]["status"] == "failed"
+    assert track_manifest["stages"]["midi"]["elapsed_time_seconds"] >= 0
     assert track_manifest["midi"] == {}
     assert not (output_dir / "guitar" / "midi" / "guitar.mid").exists()
     assert track_manifest["warnings"] == [
