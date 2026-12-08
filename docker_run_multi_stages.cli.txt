@@ -1,0 +1,22 @@
+# 1. Separacja stemów z zapisem osobnego manifestu
+#/usr/bin/python3 src/audio_toolkit.py /app/data/input_audio /app/data/output_results \
+#  --only-demucs \
+#  --json-out /app/data/output_results/manifest_demucs.json
+
+/usr/bin/docker run --rm -it -v "$(/bin/pwd)/data:/app/data" audio-toolkit /app/data/input_audio /app/data/output_results --stage full --only-demucs --json-out /app/data/output_results/manifest_demucs.json
+
+# 2. Dalsze etapy na gotowych stemach z zapisem drugiego manifestu
+#/usr/bin/python3 src/audio_toolkit.py /app/data/input_audio /app/data/output_results \
+#  --skip-demucs \
+#  --spectro \
+#  --json-out /app/data/output_results/manifest_post.json
+
+/usr/bin/docker run --rm -it -v "$(pwd)/data:/app/data" audio-toolkit /app/data/input_audio /app/data/output_results --stage full --skip-demucs --spectrogram --json-out /app/data/output_results/manifest_post.json
+
+# 3. Ponowne wygenerowanie brakujących spektrogramów
+/usr/bin/docker run --rm -it -v "$(pwd)/data:/app/data" audio-toolkit /app/data/input_audio /app/data/output_results --only-spectrogram --json-out /app/data/output_results/manifest_spectro.json
+# Dla pojedynczego stemu, np. tylko bass:
+# /usr/bin/docker run --rm -it -v "$(pwd)/data:/app/data" audio-toolkit /app/data/input_audio /app/data/output_results --only-spectrogram bass --json-out /app/data/output_results/manifest_spectro.json
+
+# 4. Scalenie manifestów ze wszystkich etapów
+/usr/bin/python3 merge_manifests.py "$(/bin/pwd)/data/output_results/manifest_demucs.json" "$(/bin/pwd)/data/output_results/manifest_post.json" "$(/bin/pwd)/data/output_results/manifest_spectro.json" --output "$(/bin/pwd)/data/output_results/manifest_merged.json"
