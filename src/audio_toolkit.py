@@ -712,10 +712,18 @@ def run_process_pipeline(
     skip_asr: bool = False,
     skip_demucs: bool = False,
     only_demucs: bool = False,
+    only_spectro: bool = False,
+    spectro_stem: str | None = None,
 ) -> dict:
     """Uruchamia potok przetwarzania audio dla wybranego etapu lub pełnej konfiguracji."""
     if skip_demucs and only_demucs:
         raise ValueError("skip_demucs and only_demucs cannot both be enabled.")
+    if only_demucs and only_spectro:
+        raise ValueError("--only-demucs and --only-spectro cannot both be enabled.")
+    if spectro_stem and not only_spectro:
+        raise ValueError("A spectrogram stem can only be specified with --only-spectro.")
+    if only_spectro and spectro_stem:
+        spectro_stem = Path(spectro_stem).stem.lower().removeprefix("spectrogram.")
 
     pipeline_started_at = time.perf_counter()
     input_dir = input_dir.resolve()
@@ -769,7 +777,9 @@ def run_process_pipeline(
         "toolkit_version": "1.0.0",
         "input_dir": str(input_dir),
         "output_dir": str(output_dir),
-        "pipeline_stage": "demucs" if only_demucs else stage,
+        "pipeline_stage": (
+            "demucs" if only_demucs else "spectrogram" if only_spectro else stage
+        ),
         "input_files": [p.name for p in audio_files],
         "processed_files_count": len(audio_files),
         "results": [],
@@ -785,7 +795,11 @@ def run_process_pipeline(
         stems_dir = track_out_dir / "stems"
         midi_dir = track_out_dir / "midi"
         asr_dir = track_out_dir / "asr"
-        spectro_dir = track_out_dir / "spectrograms" if spectro_bool else None
+        spectro_dir = (
+            track_out_dir / "spectrograms"
+            if spectro_bool or only_spectro
+            else None
+        )
         
         warnings: list[str] = []
         logs: list[dict[str, str]] = []
@@ -811,7 +825,7 @@ def run_process_pipeline(
             "stems": {},
             "midi": {},
             "transcription": None,
-            "spectrograms": {} if spectro_bool else None,
+            "spectrograms": {} if spectro_bool or only_spectro else None,
             "models": {
                 "demucs": {
                     "package_version": model_versions["demucs"],
@@ -821,7 +835,9 @@ def run_process_pipeline(
                     "package_version": model_versions["basic_pitch"],
                     "model": (
                         "ICASSP_2022"
-                        if not only_demucs and stage in {"full", "tf"}
+                        if not only_demucs
+                        and not only_spectro
+                        and stage in {"full", "tf"}
                         else None
                     ),
                 },
@@ -830,6 +846,7 @@ def run_process_pipeline(
                     "model": (
                         asr_model
                         if not only_demucs
+                        and not only_spectro
                         and stage in {"full", "asr"}
                         and not skip_asr
                         else None
@@ -841,7 +858,7 @@ def run_process_pipeline(
             "stages": {
                 "demucs": skipped_stage(
                     "Demucs was skipped because existing stems are being reused."
-                    if skip_demucs
+                    if skip_demucs or only_spectro
                     else "Not included in the requested pipeline stage."
                     if not only_demucs and stage not in {"full", "base"}
                     else "Demucs was not run."
@@ -849,6 +866,8 @@ def run_process_pipeline(
                 "analysis": skipped_stage(
                     "Only Demucs was requested."
                     if only_demucs
+                    else "Only spectrogram generation was requested."
+                    if only_spectro
                     else "Not included in the requested pipeline stage."
                     if stage not in {"full", "base"}
                     else "No analysis was run."
@@ -856,11 +875,15 @@ def run_process_pipeline(
                 "midi": skipped_stage(
                     "Only Demucs was requested."
                     if only_demucs
+                    else "Only spectrogram generation was requested."
+                    if only_spectro
                     else "No eligible stems were processed for MIDI."
                 ),
                 "asr": skipped_stage(
                     "Only Demucs was requested."
                     if only_demucs
+                    else "Only spectrogram generation was requested."
+                    if only_spectro
                     else "ASR was disabled by the --no-asr option."
                     if skip_asr
                     else "Not included in the requested pipeline stage."
@@ -871,7 +894,7 @@ def run_process_pipeline(
                     "Only Demucs was requested."
                     if only_demucs
                     else "Spectrogram generation was not requested."
-                    if not spectro_bool
+                    if not spectro_bool and not only_spectro
                     else "Not included in the requested pipeline stage."
                     if stage not in {"full", "base"}
                     else "No eligible stems were processed."
@@ -881,8 +904,8 @@ def run_process_pipeline(
         }
 
         demucs_failed = False
-        if only_demucs or stage in {"full", "base"}:
-            if skip_demucs:
+        if only_demucs or only_spectro or stage in {"full", "base"}:
+            if skip_demucs or only_spectro:
                 actual_stems_path = get_existing_demucs_stems(stems_dir)
                 print(
                     f"[audio-toolkit][base] Reusing existing stems from "
@@ -970,7 +993,7 @@ def run_process_pipeline(
 
         track_out_dir.mkdir(parents=True, exist_ok=True)
 
-        if stage in {"full", "base"}:
+        if not only_spectro and stage in {"full", "base"}:
             # 2. Analiza Audio (BPM, Key, Tonality)
             print(
                 f"[audio-toolkit][base] Analyzing {audio_path.name}.",
@@ -1037,11 +1060,44 @@ def run_process_pipeline(
             detected_tempo = 120.0
 
         # 3. Przetwarzanie Poszczególnych Ścieżek (MIDI / ASR / Heurystyka)
-        midi_dir.mkdir(parents=True, exist_ok=True)
+        if not only_spectro:
+            midi_dir.mkdir(parents=True, exist_ok=True)
+        spectro_stem_found = False
         for stem_file in (
             () if demucs_failed else actual_stems_path.glob("*.wav")
         ):
             stem_type = stem_file.stem.lower()
+            if only_spectro:
+                if spectro_stem and stem_type != spectro_stem:
+                    continue
+                spectro_stem_found = True
+                spectro_dir.mkdir(parents=True, exist_ok=True)
+                out_spectro = spectro_dir / f"spectrogram.{stem_type}.png"
+                try:
+                    with timed_stage(track_manifest["stages"]["spectrogram"]):
+                        run_spectrogram_with_chunking(
+                            stem_file,
+                            out_spectro,
+                            stage="base",
+                            debug_steps=debug_steps,
+                        )
+                except subprocess.CalledProcessError as exc:
+                    out_spectro.unlink(missing_ok=True)
+                    message = (
+                        f"Spectrogram generation failed for {stem_file.name} "
+                        f"(exit code {exc.returncode})"
+                    )
+                    track_manifest["warnings"].append(message)
+                    track_manifest["logs"].append(
+                        {"level": "warning", "message": message}
+                    )
+                    track_manifest["status"] = "failed"
+                else:
+                    track_manifest["spectrograms"][stem_type] = os.path.relpath(
+                        out_spectro, track_out_dir
+                    )
+                continue
+
             print(
                 f"[audio-toolkit] Processing stem {stem_file.name} for {audio_path.name}.",
                 flush=True,
@@ -1173,6 +1229,10 @@ def run_process_pipeline(
                     track_manifest["status"] = "failed"
                 else:
                     track_manifest["spectrograms"][stem_type] = str(out_spectro) if write_absolute_paths_bool else os.path.relpath(out_spectro, track_out_dir)
+        if only_spectro and spectro_stem and not spectro_stem_found:
+            raise FileNotFoundError(
+                f"Stem '{spectro_stem}' was not found in {actual_stems_path}."
+            )
         analysis_data = track_manifest["analysis"]
         if isinstance(analysis_data, list):
             analysis_data = next(
@@ -1218,6 +1278,9 @@ app = typer.Typer(
 def run(
     input_dir: Path = typer.Argument(..., help="Katalog wejściowy z plikami audio"),
     output_dir: Path = typer.Argument(..., help="Katalog wyjściowy na wyniki"),
+    spectro_stem: Optional[str] = typer.Argument(
+        None, help="Opcjonalna nazwa pojedynczego stemu dla --only-spectro"
+    ),
     stage: str = typer.Option("full", help="Etap: base, tf, asr lub full"),
     stems: int = typer.Option(6, help="Liczba stemów (domyślnie: 6)"),
     lang: str = typer.Option("en", help="Język transkrypcji ASR (domyślnie: en)"),
@@ -1244,6 +1307,12 @@ def run(
         "--only-generate-stems",
         help="Generuje wyłącznie stemy, pomijając kolejne etapy.",
     ),
+    only_spectro: bool = typer.Option(
+        False,
+        "--only-spectro",
+        "--only-spectrogram",
+        help="Generuje wyłącznie brakujące spektrogramy z istniejących stemów.",
+    ),
     debug_steps: Optional[List[str]] = typer.Option(
         None,
         "--debug-steps",
@@ -1258,13 +1327,21 @@ def run(
         raise typer.BadParameter(
             "--skip-demucs and --only-demucs cannot both be enabled."
         )
+    if only_demucs and only_spectro:
+        raise typer.BadParameter(
+            "--only-demucs and --only-spectro cannot both be enabled."
+        )
+    if spectro_stem and not only_spectro:
+        raise typer.BadParameter(
+            "A spectrogram stem can only be specified with --only-spectro."
+        )
 
     debug_steps_set = set(debug_steps) if debug_steps is not None else None
     if debug and debug_steps_set is None:
         debug_steps_set = {"base", "tf", "asr"}
 
     ensure_venv_interpreters(
-        stage="base" if only_demucs else stage,
+        stage="base" if only_demucs or only_spectro else stage,
         skip_asr=skip_asr,
     )
     manifest = run_process_pipeline(
@@ -1279,6 +1356,8 @@ def run(
         skip_asr=skip_asr,
         skip_demucs=skip_demucs,
         only_demucs=only_demucs,
+        only_spectro=only_spectro,
+        spectro_stem=spectro_stem,
     )
 
     target_json = json_out or (output_dir.resolve() / "manifest.json")
