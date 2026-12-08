@@ -48,8 +48,12 @@ def merge_track(first: dict, second: dict) -> dict:
     if isinstance(t1, (int, float)) and isinstance(t2, (int, float)):
         merged["processing_time_seconds"] = round(float(t1) + float(t2), 3)
         
-    statuses = {first.get("status"), second.get("status")}
-    merged["status"] = "failed" if "failed" in statuses else "success"
+    failed_stage = any(
+        stage.get("status") == "failed" for stage in merged["stages"].values()
+    )
+    if not merged["stages"]:
+        failed_stage = "failed" in {first.get("status"), second.get("status")}
+    merged["status"] = "failed" if failed_stage else "success"
     return merged
 
 def merge_manifests(demucs_manifest: dict, rest_manifest: dict) -> dict:
@@ -64,12 +68,22 @@ def merge_manifests(demucs_manifest: dict, rest_manifest: dict) -> dict:
         if item.get("file_name")
     }
     combined_results = []
+    rest_file_names = {
+        item.get("file_name")
+        for item in (rest_manifest.get("results") or [])
+        if item.get("file_name")
+    }
     for item in rest_manifest.get("results") or []:
         fname = item.get("file_name")
         if fname and fname in by_name:
             combined_results.append(merge_track(by_name[fname], item))
         else:
             combined_results.append(item)
+    combined_results.extend(
+        item
+        for item in demucs_manifest.get("results") or []
+        if item.get("file_name") not in rest_file_names
+    )
             
     merged["results"] = combined_results
     
@@ -78,27 +92,44 @@ def merge_manifests(demucs_manifest: dict, rest_manifest: dict) -> dict:
     if isinstance(t1, (int, float)) and isinstance(t2, (int, float)):
         merged["processing_time_seconds"] = round(float(t1) + float(t2), 3)
         
-    top_statuses = {demucs_manifest.get("status"), rest_manifest.get("status")} | {
-        r.get("status") for r in combined_results
-    }
-    merged["status"] = "failed" if "failed" in top_statuses else "success"
+    if combined_results:
+        merged["status"] = (
+            "failed"
+            if any(result.get("status") == "failed" for result in combined_results)
+            else "success"
+        )
+    else:
+        merged["status"] = (
+            "failed"
+            if "failed"
+            in {demucs_manifest.get("status"), rest_manifest.get("status")}
+            else "success"
+        )
     return merged
     
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description="Łączy manifest z etapu Demucs oraz manifest z dalszego przetwarzania."
+        description="Łączy wiele manifestów z kolejnych etapów przetwarzania."
     )
-    parser.add_argument("demucs_json", type=Path, help="Manifest z pierwszego etapu")
-    parser.add_argument("next_json", type=Path, help="Manifest z drugiego etapu")
-    parser.add_argument("output_json", type=Path, help="Docelowy scalony manifest JSON")
+    parser.add_argument(
+        "manifests",
+        type=Path,
+        nargs="+",
+        help="Manifesty wejściowe w kolejności przetwarzania",
+    )
+    parser.add_argument(
+        "-o", "--output", type=Path, required=True,
+        help="Ścieżka docelowego scalonego manifestu JSON",
+    )
     args = parser.parse_args()
     
-    m1 = json.loads(args.demucs_json.read_text(encoding="utf-8"))
-    m2 = json.loads(args.next_json.read_text(encoding="utf-8"))
-    result = merge_manifests(m1, m2)
+    result = json.loads(args.manifests[0].read_text(encoding="utf-8"))
+    for manifest_path in args.manifests[1:]:
+        next_manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        result = merge_manifests(result, next_manifest)
     
-    args.output_json.parent.mkdir(parents=True, exist_ok=True)
-    args.output_json.write_text(
+    args.output.parent.mkdir(parents=True, exist_ok=True)
+    args.output.write_text(
         json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8"
     )
     
