@@ -306,6 +306,7 @@ audio_toolkit.py INPUT OUTPUT [OPTIONS]
 | `--stems` | `6` | Number of stems to request; valid value: `6` |
 | `--skip-demucs` | disabled | Reuse existing stems in the output directory instead of separating again |
 | `--only-demucs`, `--only-generate-stems` | disabled | Generate stems only; skip analysis and all subsequent processing |
+| `--only-spectro`, `--only-spectrogram` | disabled | Generate spectrograms only; skip stems, analysis, ASR |
 | `--lang` | `en` | Transcription language |
 | `--model` | `small` | ASR model |
 | `--json-out` | none | Path for the consolidated JSON report |
