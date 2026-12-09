@@ -42,5 +42,6 @@ data/output_podcast*/*
 .cache/
 
 *cli.txt
+!docker_run_multi_stages.cli.txt
 .cache_huggingface/
 .whisper/
