@@ -87,6 +87,29 @@ To confirm that the image was created:
 docker images audio-automation-toolkit
 ```
 
+## Quickstart
+
+Start by placing one or more supported audio files in a directory. The CLI
+currently processes one directory per invocation, so to process a single file,
+copy it into a dedicated input directory:
+
+```/bin/bash
+mkdir -p quickstart/input quickstart/output
+cp /path/to/song.wav quickstart/input/song.wav
+
+docker build -t audio-automation-toolkit .
+docker run --rm -it \
+  -v "$(pwd)/quickstart:/app/quickstart" \
+  audio-automation-toolkit \
+  /app/quickstart/input \
+  /app/quickstart/output \
+  --stage full
+```
+
+The default run selects 6 stems and the `small` Whisper model. Results for
+`song.wav` are written under `quickstart/output/song/`, and the run-wide
+manifest is written to `quickstart/output/manifest.json`.
+
 ## Basic usage
 
 The `data/input_audio` and `data/output_results` directories are mounted in the container under `/app/data`.
@@ -241,7 +264,7 @@ timestamps and novelty scores in `<track>/structural_changes.json` and in the
 track's `structural_changes` manifest field. This reports candidate cut points;
 it does not modify or split the source audio.
 
-## Output
+## Outputs / Manifest
 
 For an input file such as:
 
@@ -284,6 +307,51 @@ Each track in the JSON report includes a `stages` object for Demucs, analysis,
 MIDI, ASR, and spectrogram generation. Every stage records its
 `elapsed_time_seconds` and a `status` of `success`, `failed`, or `skipped`;
 skipped stages also include a reason.
+
+The default manifest path is `OUTPUT/manifest.json`. It can be changed with
+`--json-out`.
+
+The run-level manifest contains:
+
+| Field | Contents |
+|---|---|
+| `toolkit_version` | Toolkit manifest format/version identifier |
+| `input_dir`, `output_dir` | Absolute or container-visible input and output paths |
+| `pipeline_stage` | Requested stage, or `demucs` / `spectrogram` for an only-stage run |
+| `input_files` | Supported input filenames found in the input directory |
+| `processed_files_count` | Number of input files submitted to the pipeline |
+| `asr_language` | Normalized ASR language, or `null` |
+| `status` | Run status: `success` or `failed` |
+| `results` | Per-track manifests |
+| `processing_time_seconds` | Total pipeline wall time |
+
+Each entry in `results` contains the track name and source metadata:
+
+- `file_name`, `source_file`, `original_path`, SHA-256 `checksum`, and
+  `checksum_algorithm`
+- `duration_seconds`, `sample_rate`, `channels`
+- `analysis`, including tempo/key/tonality segments and optional structural
+  change timestamps
+- `structural_changes` and `structural_changes_file`
+- `stems`, `midi`, `transcription`, and `spectrograms`
+- `outputs.stems`, `outputs.midi`, and `outputs.lyrics` with relative paths
+- `models.demucs`, `models.basic_pitch`, and `models.whisper`, including pinned
+  package versions and selected model names
+- `stages.demucs`, `stages.analysis`, `stages.midi`, `stages.asr`, and
+  `stages.spectrogram`; each has `status`, `elapsed_time_seconds`, and, when
+  skipped or unavailable, `reason`
+- `warnings`, `logs`, `processing_time_seconds`, and track `status`
+
+The default 6-stem layout is:
+
+```text
+stems/{vocals,drums,bass,other,guitar,piano}.wav
+midi/{vocals,drums,bass,other,guitar,piano}.mid
+asr/vocals.{txt,json,srt}
+```
+
+Files omitted from these lists were not generated. Demucs can fall back to the
+4-stem model, and stage failures are retained in the track and run statuses.
 
 ## CLI parameters
 
@@ -421,7 +489,28 @@ Audio files can take up a lot of disk space. We recommend:
 - using Git LFS if audio files need to be version-controlled,
 - ignoring output directories in `.gitignore`.
 
-Models and dependencies used by Demucs, Basic Pitch, and the ASR module may have separate license terms. Check the licenses of all components before using the project publicly.
+## Component licenses
+
+The repository license applies to the toolkit source. It does not relicense
+third-party software, models, Docker layers, weights, audio, or presets. Before
+redistribution or commercial use, check the upstream terms and the terms of
+everything included in your final image or asset pack:
+
+| Component | License / distribution note |
+|---|---|
+| Audio Automation Toolkit source | Personal-use license in this repository; written permission is required for commercial use |
+| FFmpeg / FFmpeg package in the image | FFmpeg licensing depends on build options and linked codecs; this image uses a Debian FFmpeg package and must be reviewed for LGPL/GPL obligations |
+| Demucs | MIT; model weights have their own upstream distribution terms |
+| Basic Pitch | MIT project/license terms; verify the exact model-weight terms used by your build |
+| OpenAI Whisper | MIT |
+| TensorFlow | Apache License 2.0 |
+| PyTorch | BSD-3-Clause |
+| CUDA, NVIDIA runtime, and the PyTorch Docker base | Separate NVIDIA and third-party terms; host GPU drivers are not distributed by this repository |
+| GeneralUser GS SoundFont / presets | Separate attribution or redistribution terms; confirm the exact bundled SoundFont license before sharing asset packs |
+
+Model weights and user-recorded audio are not granted by this project license.
+Sharing a Docker image or deployment package may require source or attribution
+notices for LGPL/GPL dependencies and is subject to all upstream terms.
 
 ## Limitations
 
@@ -439,14 +528,11 @@ Possible future improvements:
 - configuration through YAML or TOML,
 - support for processing a single file,
 - logging to a file,
-- per-file error reporting instead of stopping the entire pipeline,
-- unit tests for modules,
 - Docker image integration tests,
-- GPU support,
 - validation of generated MIDI files,
-- an option to skip selected pipeline stages,
-- recording the execution time of each stage.
+- broader model/license automation for released images.
 
 ## License
 
-Distributed under the Python Software Foundation License / Open-Source guidelines. Check individual component licenses (Demucs, TensorFlow, Whisper) before commercial deployment.
+Distributed under the [Audio Automation Toolkit Personal Use License](LICENSE).
+Commercial use requires separate written permission from the copyright holder.
