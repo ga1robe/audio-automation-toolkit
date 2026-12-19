@@ -449,4 +449,13 @@ Possible future improvements:
 
 ## License
 
-Distributed under the Python Software Foundation License / Open-Source guidelines. Check individual component licenses (Demucs, TensorFlow, Whisper) before commercial deployment.
+The code in this repository is licensed under the [MIT License](LICENSE).
+
+The MIT License covers the toolkit code only. It does not grant rights to
+audio, MIDI, graphics, videos, music projects or asset packs produced or sold
+separately; ready-made packs are available under their own terms on
+[itch.io](https://ga1robe.itch.io/).
+
+Third-party tools, libraries and models used by the pipeline — including
+Demucs, Basic Pitch, Whisper/faster-whisper and TensorFlow — remain subject
+to their respective licenses. Review those terms before commercial deployment.
